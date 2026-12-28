@@ -144,9 +144,12 @@ scope   = "wim"                   # "wim" | "iso" | "both"
 patch_cpuid = true
 
 [[replace]]
-id      = "wincodecs"
-file    = "WindowsCodecs.dll"
-target  = "Windows/System32/WindowsCodecs.dll"
+id        = "wincodecs"
+file      = "WindowsCodecs.dll"
+target    = "Windows/System32/WindowsCodecs.dll"
+min_build = 22621                 # Optional minimum PE build version
+max_build = 25398                 # Optional maximum PE build version
+arch      = "x64"                 # Optional PE architecture ("x64" | "x86")
 
 [[registry]]
 id          = "disable_refs"

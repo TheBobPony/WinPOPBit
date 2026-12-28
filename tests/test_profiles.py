@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import io
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from scripts import gen_docs, popf_lint
 from src.core.profile import (
     ProfileValidationError,
     discover_profiles,
     load_profile,
+    read_pe_blob_info,
     resolve_profile_path,
 )
-from winpopbit import apply_profile_build_overrides
+from winpopbit import _profile_requires_blobs, apply_profile_build_overrides
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,16 +40,32 @@ class TestProfilesAndDocs(unittest.TestCase):
         via = load_profile(ROOT / "profiles" / "win11_via_u3xxx.profile")
         w10 = load_profile(ROOT / "profiles" / "win10_nx.profile")
 
-        # win11_sse42 inherits _base_win11 and adds 3 DLL replacements
+        # win11_sse42 inherits _base_win11 and adds 4 DLL replacements (builds 22621..25398)
         self.assertEqual(
-            [r.id for r in w11.replaces], ["wincodecs", "msxml6", "msxml6_wow64"]
+            [r.id for r in w11.replaces],
+            ["wincodecs", "wincodecs_wow64", "msxml6", "msxml6_wow64"],
         )
+        for rep in w11.replaces:
+            self.assertEqual(rep.min_build, 22621)
+            self.assertEqual(rep.max_build, 25398)
+            self.assertIn(rep.arch, ("x64", "x86"))
+        by_rep = {r.id: r for r in w11.replaces}
+        self.assertEqual(by_rep["wincodecs_wow64"].file, "WindowsCodecs_wow64.dll")
+        self.assertEqual(
+            by_rep["wincodecs_wow64"].targets, ("Windows/SysWOW64/WindowsCodecs.dll",)
+        )
+        self.assertEqual(by_rep["wincodecs_wow64"].arch, "x86")
+        self.assertEqual(by_rep["wincodecs"].arch, "x64")
+
         self.assertEqual(len(via.replaces), 0)
+        self.assertTrue(_profile_requires_blobs(w11))
+        self.assertFalse(_profile_requires_blobs(via))
+        self.assertFalse(_profile_requires_blobs(w10))
         self.assertEqual([a.id for a in w11.applies], [a.id for a in via.applies])
         self.assertTrue(any(r.id == "disable_refs" for r in w11.registry))
         self.assertTrue(any("nx AlwaysOff" in c for c in w10.bcd_commands))
 
-        # Validation passes with allow_missing=True (no real 23H2 DLLs in repo)
+        # Validation passes with allow_missing=True (no real 23H2 DLLs required in CI)
         self.assertTrue(via.validate(ROOT / "blobs", allow_missing=False))
         self.assertTrue(w10.validate(ROOT / "blobs", allow_missing=False))
         self.assertTrue(w11.validate(ROOT / "blobs", allow_missing=True))
@@ -169,6 +189,100 @@ extra_commands = ["/set {default} debug on"]
             )
             with self.assertRaises(ProfileValidationError):
                 load_profile(d / "a.profile")
+
+    def test_blob_version_range_and_missing_detection(self):
+        w11 = load_profile(ROOT / "profiles" / "win11_sse42.profile")
+        via = load_profile(ROOT / "profiles" / "win11_via_u3xxx.profile")
+
+        with tempfile.TemporaryDirectory() as td:
+            missing_dir = Path(td) / "no_such_blobs"
+
+            # VIA profile never requires blobs
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertTrue(via.validate(missing_dir, allow_missing=False))
+            self.assertEqual(buf.getvalue(), "")
+
+            # Win11 SSE4.2 profile warns loudly about missing blobs + SSE4.1 perf impact
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertFalse(w11.validate(missing_dir, allow_missing=False))
+            out = buf.getvalue()
+            self.assertIn("not found", out.lower())
+            self.assertIn("WindowsCodecs_wow64.dll", out)
+            self.assertIn("SSE4.1", out)
+            self.assertIn("performance", out.lower())
+
+            # Skipping missing blobs is allowed via allow_missing=True
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertTrue(w11.validate(missing_dir, allow_missing=True))
+            self.assertIn("SSE4.1", buf.getvalue())
+
+            # Present blobs with invalid/non-PE content always fail (even with allow_missing=True)
+            blobs_dir = Path(td) / "blobs"
+            blobs_dir.mkdir()
+            for rep in w11.replaces:
+                (blobs_dir / rep.file).write_bytes(b"not a pe")
+            self.assertEqual(read_pe_blob_info(blobs_dir / "WindowsCodecs.dll"), (None, None, None))
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertFalse(w11.validate(blobs_dir, allow_missing=True))
+            self.assertIn("not a valid Windows PE binary", buf.getvalue())
+
+            # Boundary builds 22621 and 25398 pass when arch matches
+            def _fake_info(build_map):
+                def _inner(path):
+                    name = Path(path).name
+                    return build_map[name]
+                return _inner
+
+            valid_min = {
+                "WindowsCodecs.dll": (22621, "10.0.22621.1", "x64"),
+                "WindowsCodecs_wow64.dll": (22621, "10.0.22621.1", "x86"),
+                "msxml6.dll": (22621, "6.30.22621.1", "x64"),
+                "msxml6_wow64.dll": (22621, "6.30.22621.1", "x86"),
+            }
+            with mock.patch("src.core.profile.read_pe_blob_info", side_effect=_fake_info(valid_min)):
+                self.assertTrue(w11.validate(blobs_dir, allow_missing=False))
+
+            valid_max = {
+                "WindowsCodecs.dll": (25398, "10.0.25398.1", "x64"),
+                "WindowsCodecs_wow64.dll": (25398, "10.0.25398.1", "x86"),
+                "msxml6.dll": (25398, "6.30.25398.1", "x64"),
+                "msxml6_wow64.dll": (25398, "6.30.25398.1", "x86"),
+            }
+            with mock.patch("src.core.profile.read_pe_blob_info", side_effect=_fake_info(valid_max)):
+                self.assertTrue(w11.validate(blobs_dir, allow_missing=False))
+
+            # Too old (< 22621) or too new (> 25398) MUST fail even with allow_missing=True
+            for bad_build in (22620, 25399, 26100, 29728):
+                bad_map = dict(valid_max)
+                bad_map["WindowsCodecs_wow64.dll"] = (bad_build, f"10.0.{bad_build}.1", "x86")
+                with mock.patch("src.core.profile.read_pe_blob_info", side_effect=_fake_info(bad_map)):
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        self.assertFalse(w11.validate(blobs_dir, allow_missing=True))
+                    self.assertIn("22621..25398", buf.getvalue())
+                    self.assertIn(str(bad_build), buf.getvalue())
+
+            # Wrong architecture (x64 binary placed in WindowsCodecs_wow64.dll) MUST fail
+            wrong_arch = dict(valid_max)
+            wrong_arch["WindowsCodecs_wow64.dll"] = (25398, "10.0.25398.1", "x64")
+            with mock.patch("src.core.profile.read_pe_blob_info", side_effect=_fake_info(wrong_arch)):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    self.assertFalse(w11.validate(blobs_dir, allow_missing=True))
+                self.assertIn("expected x86", buf.getvalue())
+
+        # If real blobs are present in workspace blobs/, verify read_pe_blob_info parses them
+        real_wincodecs = ROOT / "blobs" / "WindowsCodecs.dll"
+        if real_wincodecs.is_file():
+            bld, ver, arch = read_pe_blob_info(real_wincodecs)
+            self.assertIsNotNone(bld)
+            self.assertGreaterEqual(bld, 22621)
+            self.assertLessEqual(bld, 25398)
+            self.assertEqual(arch, "x64")
 
     def test_resolve_profile_path(self):
         p = resolve_profile_path("win10_nx", ROOT / "profiles")

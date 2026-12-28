@@ -26,7 +26,7 @@ While this sounds virtually impossible on the surface, the amount of WRMSRs and 
 - Windows ADK (Deployment Tools) for `oscdimg.exe`. It will be automatically downloaded if missing.
 - [wimlib](https://wimlib.net) (`wimlib-imagex.exe`) for WIM image editing. It will be automatically downloaded to `tools\wimlib` if missing.
 - [7-Zip](https://www.7-zip.org) (`7z.exe`) for extracting the source ISO. An installed copy is used if present; otherwise it will be automatically downloaded to `tools\7zip`.
-- _(If patching Windows 11 and lack SSE4.1)_ A copy of `WindowsCodecs.dll` (64-bit) and `msxml6.dll` (both 64-bit and 32-bit) extracted from Windows 11 23H2 placed into the `blobs/` directory (see *"Why do I need DLLs?"* below). The 32-bit WOW64 variant of msxml6.dll must be renamed to "msxml6_wow64.dll".
+- _(If patching Windows 11 and lack SSE4.1)_ Copies of `WindowsCodecs.dll` (both 64-bit and 32-bit) and `msxml6.dll` (both 64-bit and 32-bit) extracted from Windows 11 22H2/23H2 (builds `22621`–`25398`) placed into the `blobs/` directory (see *"Why do I need DLLs?"* below). The 32-bit WOW64 variants must be renamed to `WindowsCodecs_wow64.dll` and `msxml6_wow64.dll`. You can skip missing blobs, but performance will be severely impacted on CPUs lacking SSE4.1.
 
 ## Usage
 
@@ -116,10 +116,7 @@ on basically anything that can run a Win32 executable.
 > [!IMPORTANT]
 > The **one** exception to this requirement is some VIA U3xxx CPUs, since they have SSE4.1. For these, use the `win11_via_u3xxx` profile (`-p win11_via_u3xxx`).
 
-For some reason, Microsoft compiled `WindowsCodecs.dll` and `msxml6.dll` with SSE4.1 instructions (`PMOVSXBW` and `PMOVZXBW`). If you do not replace `WindowsCodecs.dll`, Windows Setup will crash and restart when attempting to execute it.
-Even if you deploy the WIM manually, Windows will later enter Automatic Recovery as it tries to execute setup.exe again to finish installing.
-Likewise, skipping `msxml6.dll` will cause Windows to appear to install, but later fail to register *any* AppX package, resulting in "Why did my PC restart?" and a very broken install that can't even start explorer.
-For these reasons, replacing these files with their 23H2 versions in `blobs/` is required.
+For some reason, Microsoft compiled `WindowsCodecs.dll` (both 64-bit and 32-bit WOW64) and `msxml6.dll` (both 64-bit and 32-bit WOW64) with unconditional SSE4.1 instructions (`PMOVSXBW`, `PMOVZXBW`, `PINSRD`, `PEXTRD`, `PMULLD`, `PBLENDVB`, etc.). While WinPOPBit's runtime `#UD` handler can emulate these instructions, skipping the replacement DLLs (`WindowsCodecs.dll`, `WindowsCodecs_wow64.dll`, `msxml6.dll`, `msxml6_wow64.dll` from builds `22621`–`25398`) causes severe performance impact on CPUs lacking SSE4.1 whenever 64-bit or 32-bit apps decode images or parse XML. WinPOPBit validates that any replacement DLL placed in `blobs/` falls within builds `22621`–`25398` (and matches the expected `x64`/`x86` architecture).
 
 ## Declarative Patches (`.popf`) & Device-Tree Profiles (`.profile`)
 WinPOPBit defines every binary patch in self-documenting, C99-portable `.popf` files under [`patches/`](patches/) (with code caves compiled from commented GNU assembly in [`patches/asm/`](patches/asm/) and verified via `python scripts/popf_asm.py --check`), and composes ISO builds using device-tree `.profile` files under [`profiles/`](profiles/):

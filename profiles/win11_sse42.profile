@@ -10,29 +10,48 @@ profile_version = 1
 id              = "win11_sse42"
 title           = "Windows 11 24H2+  -  Unsupported CPU bypass (K10, Core 2, Athlon 64, P4)"
 summary         = "Unified Windows 11 24H2..27H2 bypass with runtime CPUID-gated emulation and 23H2 SSE4.1-free DLLs."
-notes           = "Needs 23H2 WindowsCodecs.dll + msxml6.dll (64-bit and msxml6_wow64.dll) in blobs\\."
+notes           = "Needs build 22621..25398 WindowsCodecs.dll, WindowsCodecs_wow64.dll, msxml6.dll, and msxml6_wow64.dll in blobs\\."
 order           = 10
 extends         = "_base_win11.profile"
 
-# Windows Codecs 64-bit library: replaces SSE4.1 PMOVSXBW build with 23H2 binary.
-# Windows Setup will immediately close without this.
+# Windows Codecs 64-bit library: replaces SSE4.1 PMOVSXBW build with 22H2/23H2 binary.
+# Without this, SSE4.1-lacking CPUs fall back to heavy #UD emulation (or crash in Setup).
 [[replace]]
 id          = "wincodecs"
 file        = "WindowsCodecs.dll"
 target      = "Windows/System32/WindowsCodecs.dll"
-description = "Windows Codecs 64-bit library (Replaces SSE4.1 instructions with 23H2 build)"
+min_build   = 22621
+max_build   = 25398
+arch        = "x64"
+description = "Windows Codecs 64-bit library (Replaces SSE4.1 instructions with build 22621..25398)"
 
-# MSXML6 64-bit library: replaces SSE4.1 PMOVZXBW build with 23H2 binary.
-# Without this, newer 24H2 installs break with "Why did my PC restart?".
+# Windows Codecs WOW64 library: replaces SSE4.1 instructions with 22H2/23H2 binary for 32-bit apps.
+[[replace]]
+id          = "wincodecs_wow64"
+file        = "WindowsCodecs_wow64.dll"
+target      = "Windows/SysWOW64/WindowsCodecs.dll"
+min_build   = 22621
+max_build   = 25398
+arch        = "x86"
+description = "Windows Codecs WOW64 library (Replaces SSE4.1 instructions with build 22621..25398 for 32-bit apps)"
+
+# MSXML6 64-bit library: replaces SSE4.1 PMOVZXBW build with 22H2/23H2 binary.
+# Without this, newer 24H2+ installs rely on #UD emulation or break AppX registration.
 [[replace]]
 id          = "msxml6"
 file        = "msxml6.dll"
 target      = "Windows/System32/msxml6.dll"
-description = "MSXML6 64-bit library (Replaces SSE4.1 instructions with 23H2 build)"
+min_build   = 22621
+max_build   = 25398
+arch        = "x64"
+description = "MSXML6 64-bit library (Replaces SSE4.1 instructions with build 22621..25398)"
 
-# MSXML6 WOW64 library: replaces SSE4.1 PMOVZXBW build with 23H2 binary for 32-bit apps.
+# MSXML6 WOW64 library: replaces SSE4.1 PMOVZXBW build with 22H2/23H2 binary for 32-bit apps.
 [[replace]]
 id          = "msxml6_wow64"
 file        = "msxml6_wow64.dll"
 target      = "Windows/SysWOW64/msxml6.dll"
-description = "MSXML6 WOW64 library (Replaces SSE4.1 instructions with 23H2 build)"
+min_build   = 22621
+max_build   = 25398
+arch        = "x86"
+description = "MSXML6 WOW64 library (Replaces SSE4.1 instructions with build 22621..25398 for 32-bit apps)"

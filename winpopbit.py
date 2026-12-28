@@ -29,6 +29,7 @@ from src.core.profile import (
     Profile,
     discover_profiles,
     load_profile,
+    print_missing_blobs_warning,
     resolve_profile_path,
 )
 from src.iso import build_iso
@@ -174,6 +175,19 @@ def apply_profile_build_overrides(
                 entry.enabled = bool(early_bugcheck)
 
 
+def _resolve_default_blobs_dir(app_dir: str | None = None) -> str:
+    if os.path.isdir("blobs"):
+        return os.path.abspath("blobs")
+    return os.path.join(app_dir or get_app_dir(), "blobs")
+
+
+def _profile_requires_blobs(profile: Profile) -> bool:
+    """Returns True for profiles that expect replacement blobs (excludes VIA SSE4.1 profile)."""
+    if profile.id == "win11_via_u3xxx":
+        return False
+    return any(r.enabled for r in profile.replaces)
+
+
 def _print_header():
     print()
     print(RULE)
@@ -217,6 +231,24 @@ def _menu_build():
     else:
         print("  [-] Invalid selection.")
         return None
+
+    allow_missing_blobs_arg = False
+    if selected_prof is not None and _profile_requires_blobs(selected_prof):
+        blobs_dir = _resolve_default_blobs_dir()
+        missing_blobs, blob_errors = selected_prof.check_blobs(blobs_dir)
+        if blob_errors:
+            print(f"\n[!] INVALID BLOB FILE(S) IN '{blobs_dir}':")
+            for err in blob_errors:
+                print(f"  [-] {err}")
+            _pause()
+            return None
+        if missing_blobs:
+            print_missing_blobs_warning(selected_prof, blobs_dir, missing_blobs)
+            if not _ask_yes_no(
+                "\nSkip missing replacement DLLs and continue anyway?", default=False
+            ):
+                return None
+            allow_missing_blobs_arg = True
 
     print()
     iso = _ask_path("Source ISO (or extracted setup folder)", allow_dir=True)
@@ -312,6 +344,8 @@ def _menu_build():
         args.append("--no-early-bugcheck")
     if clean:
         args.append("--clean")
+    if allow_missing_blobs_arg:
+        args.append("--allow-missing-blobs")
 
     print()
     print(THIN)
@@ -708,10 +742,8 @@ COMMON USAGE EXAMPLES:
 
         if args.blobs_dir:
             blobs_dir = args.blobs_dir
-        elif os.path.isdir("blobs"):
-            blobs_dir = os.path.abspath("blobs")
         else:
-            blobs_dir = os.path.join(app_dir, "blobs")
+            blobs_dir = _resolve_default_blobs_dir(app_dir)
 
         if args.work_dir:
             work_dir = args.work_dir
@@ -731,10 +763,48 @@ COMMON USAGE EXAMPLES:
             f"from {profile.path}."
         )
 
-        if not profile.validate(blobs_dir, allow_missing=args.allow_missing_blobs):
-            print(
-                "[-] Build aborted due to profile validation errors. Use --allow-missing-blobs to bypass."
-            )
+        allow_missing = args.allow_missing_blobs
+        already_warned_missing = False
+        if _profile_requires_blobs(profile) and not allow_missing:
+            missing_blobs, blob_errors = profile.check_blobs(blobs_dir)
+            if not blob_errors and missing_blobs:
+                print_missing_blobs_warning(profile, blobs_dir, missing_blobs)
+                already_warned_missing = True
+                if sys.stdin.isatty():
+                    try:
+                        reply = (
+                            input(
+                                "\nSkip missing replacement DLLs and continue anyway? (y/N): "
+                            )
+                            .strip()
+                            .lower()
+                        )
+                    except (EOFError, KeyboardInterrupt):
+                        print()
+                        reply = ""
+                    if reply.startswith("y"):
+                        allow_missing = True
+                        if "--allow-missing-blobs" not in sys.argv:
+                            sys.argv.append("--allow-missing-blobs")
+                    else:
+                        print(
+                            f"[-] Build aborted. Place build 22621..25398 DLLs in '{blobs_dir}', "
+                            "or re-run with --allow-missing-blobs to skip."
+                        )
+                        sys.exit(1)
+                else:
+                    print(
+                        f"[-] Build aborted due to missing replacement DLLs. Place build 22621..25398 DLLs "
+                        f"in '{blobs_dir}', or pass --allow-missing-blobs to skip."
+                    )
+                    sys.exit(1)
+
+        if not profile.validate(
+            blobs_dir,
+            allow_missing=allow_missing,
+            quiet_missing=already_warned_missing,
+        ):
+            print("[-] Build aborted due to profile validation errors.")
             sys.exit(1)
 
         selected_index = None
