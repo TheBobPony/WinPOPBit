@@ -708,6 +708,8 @@ Hooking BcdSetElementData / BcdSetElementDataWithFlags intercepts:
   - BcdOSLoaderInteger_NxPolicy (0x25000020) -> forces AlwaysOff (2)
   - BcdOSLoaderString_SystemRoot (0x22000002) -> injects DisableIntegrityChecks (0x16000048) = 1
     and/or NxPolicy = AlwaysOff (2)
+  - BcdOSLoaderInteger_BootStatusPolicy (0x250000e0) -> injects DisableIntegrityChecks = 1
+    and/or NxPolicy = AlwaysOff (2) on the NewOS entry created by bootsvc.dll during upgrades
   - BcdLibraryString_ApplicationPath (0x12000002) -> injects DisableIntegrityChecks = 1
 
 Supports all 4 ABI layouts across Windows 8.0 - Windows 11 26300+:

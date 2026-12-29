@@ -34,7 +34,12 @@ from src.core.profile import (
 )
 from src.iso import build_iso
 from src.patchers import PATCHER_REGISTRY
-from src.utils import get_app_dir, is_windows7_or_newer
+from src.repair import (
+    discover_windows_installations,
+    is_winpe,
+    repair_installation,
+)
+from src.utils import get_app_dir, is_windows7_or_newer, require_admin
 
 if not is_windows7_or_newer():
     print("Error: Windows 7 or newer is required.")
@@ -429,6 +434,44 @@ def _menu_patch():
     return args
 
 
+def _menu_repair():
+    print()
+    print(THIN)
+    print("  REPAIR AN EXISTING WINDOWS INSTALLATION (after Windows Update)")
+    print(THIN)
+    found = discover_windows_installations()
+    if found:
+        print("  Detected Windows installations:")
+        for n, item in enumerate(found, 1):
+            ver_s = item.version_str or "unknown version"
+            prof_s = item.profile_id or "no config.json (will use win11_sse42)"
+            print(f"  {n}. {item.root}  [Windows {ver_s} | {prof_s}]")
+        custom_n = len(found) + 1
+        print(f"  {custom_n}. Enter a custom Windows path...")
+        print("  B. Back")
+        choice = _ask(f"\nSelect installation to repair [1-{custom_n}]", default="1")
+        if choice is None:
+            return None
+        if choice.isdigit() and 1 <= int(choice) <= len(found):
+            target = str(found[int(choice) - 1].root)
+        elif choice == str(custom_n):
+            target = _ask_path("Target Windows drive or folder (e.g. D:\\)", allow_dir=True)
+            if target is None:
+                return None
+        else:
+            print("  [-] Invalid selection.")
+            return None
+    else:
+        target = _ask_path("Target Windows drive or folder (e.g. D:\\)", allow_dir=True)
+        if target is None:
+            return None
+
+    args = ["repair", "-t", target, "-y"]
+    if not _ask_yes_no(f"Repatch Windows at '{target}' now?", default=True):
+        return None
+    return args
+
+
 def _show_cli_help(parser):
     print()
     parser.print_help()
@@ -449,12 +492,13 @@ def _interactive_menu_loop(parser):
         _print_header()
         print("  1. Build a patched ISO      Win11 unified / VIA / Win10 x64 Legacy / Win10 x86 NX")
         print("  2. Patch a single binary    ntoskrnl, winload, hal, Setup DLLs, ...")
-        print("  3. Command-line reference   all options and examples")
-        print("  4. Exit")
+        print("  3. Repair Windows install   repatch system files after Windows Update")
+        print("  4. Command-line reference   all options and examples")
+        print("  5. Exit")
         print(THIN)
         print("  Tip: type 'b' at any prompt to return to this menu.")
 
-        choice = _ask("\nSelect an option [1-4]")
+        choice = _ask("\nSelect an option [1-5]")
         if choice is None:
             continue
         if choice == "1":
@@ -462,9 +506,11 @@ def _interactive_menu_loop(parser):
         elif choice == "2":
             args = _menu_patch()
         elif choice == "3":
+            args = _menu_repair()
+        elif choice == "4":
             _show_cli_help(parser)
             continue
-        elif choice in ("4", "q", "exit", "quit"):
+        elif choice in ("5", "q", "exit", "quit"):
             return None
         else:
             print("  [-] Invalid selection.")
@@ -663,9 +709,92 @@ COMMON USAGE EXAMPLES:
         help="Explicit path to 7z.exe (or its folder). Auto-downloaded if missing.",
     )
     build_parser.add_argument(
+        "--no-recovery",
+        action="store_true",
+        help="Skip embedding the dedicated 'WinPOPBit Update Repair' recovery image into install.wim.",
+    )
+    build_parser.add_argument(
         "--no-pause",
         action="store_true",
         help="Exit immediately after a successful build without waiting for a keypress",
+    )
+
+    # Mode 3: REPAIR (Post-Windows-Update repatcher)
+    repair_parser = subparsers.add_parser(
+        "repair",
+        help="Repatch an existing Windows installation after Windows Update replaces system files",
+        description=(
+            "Auto-detects a WinPOPBit-patched Windows installation (reads config.json and "
+            "cached blobs sealed inside repair.wim or Windows\\WinPOPBit\\), backs up updated "
+            "system files, re-applies kernel/boot patches, restores 22H2/23H2 replacement DLLs, "
+            "and repairs BCD settings."
+        ),
+    )
+    repair_parser.add_argument(
+        "-t",
+        "--target",
+        default=None,
+        metavar="PATH",
+        help="Target Windows drive or folder (e.g. 'D:\\' or 'D:\\Windows'). Auto-detected if omitted.",
+    )
+    repair_parser.add_argument(
+        "-p",
+        "--profile",
+        default=None,
+        metavar="PROFILE",
+        help="Override profile name/path (defaults to target's WinPOPBit\\config.json or 'win11_sse42').",
+    )
+    repair_parser.add_argument(
+        "-b",
+        "--blobs-dir",
+        default=None,
+        metavar="DIR",
+        help="Override cached replacement DLLs folder (defaults to <target>\\WinPOPBit\\blobs).",
+    )
+    repair_parser.add_argument(
+        "--timer",
+        choices=list(TIMER_MODES),
+        default=None,
+        help="Override motherboard timer mode from saved config.json.",
+    )
+    repair_parser.add_argument(
+        "--prefetchw",
+        choices=list(PREFETCHW_MODES),
+        default=None,
+        help="Override PREFETCHW mode from saved config.json.",
+    )
+    repair_parser.add_argument(
+        "--early-bugcheck",
+        dest="early_bugcheck",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override Phase -1 early boot bugcheck setting from saved config.json.",
+    )
+    repair_parser.add_argument(
+        "--skip-bcd",
+        action="store_true",
+        help="Do not modify the system BCD store.",
+    )
+    repair_parser.add_argument(
+        "--skip-registry",
+        action="store_true",
+        help="Do not apply offline registry tweaks.",
+    )
+    repair_parser.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="Skip backing up original system files before repatching.",
+    )
+    repair_parser.add_argument(
+        "--winre",
+        action="store_true",
+        help="Friendly one-keypress WinRE recovery wizard mode.",
+    )
+    repair_parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Start repair immediately without asking for confirmation.",
     )
 
     # Interactive menu when run with no arguments or double-clicked
@@ -839,7 +968,119 @@ COMMON USAGE EXAMPLES:
             wimlib_path=args.wimlib_path,
             sevenzip_path=args.sevenzip_path,
             no_pause=args.no_pause,
+            embed_recovery=not args.no_recovery,
+            allow_missing_blobs=allow_missing,
         )
+
+    # -------------------------------------------------------------------------
+    # Execute Mode 3: REPAIR
+    # -------------------------------------------------------------------------
+    elif args.mode == "repair":
+        if not is_winpe():
+            require_admin()
+
+        profiles_dir = _find_resource_dir("profiles")
+        target_path = args.target
+
+        if not target_path:
+            found = discover_windows_installations()
+            if not found:
+                print("[-] No Windows installation was found on any drive (C:..Z:).")
+                print("    Specify one manually with: winpopbit repair --target D:\\")
+                sys.exit(1)
+
+            if len(found) == 1:
+                chosen = found[0]
+                ver_s = chosen.version_str or "unknown"
+                prof_s = chosen.profile_id or "win11_sse42 (default)"
+                print("\n" + RULE)
+                print("  WinPOPBit Update Repair")
+                print(RULE)
+                print(f"  Found Windows installation : {chosen.root}")
+                print(f"  Windows version            : {ver_s}")
+                print(f"  WinPOPBit profile          : {prof_s}")
+                if chosen.config and chosen.config.get("options"):
+                    opts_s = ", ".join(
+                        f"{k}={v}" for k, v in chosen.config["options"].items()
+                    )
+                    print(f"  Saved options              : {opts_s}")
+                print(THIN)
+                if not args.yes:
+                    try:
+                        ans = (
+                            input(
+                                "\n  Press ENTER to repair this Windows installation now (or type Q to quit): "
+                            )
+                            .strip()
+                            .lower()
+                        )
+                    except (EOFError, KeyboardInterrupt):
+                        print()
+                        sys.exit(0)
+                    if ans in ("q", "quit", "n", "no"):
+                        print("[*] Repair cancelled.")
+                        sys.exit(0)
+                target_path = str(chosen.root)
+            else:
+                print("\n" + RULE)
+                print("  WinPOPBit Update Repair  -  Select Windows installation")
+                print(RULE)
+                for n, item in enumerate(found, 1):
+                    ver_s = item.version_str or "unknown"
+                    prof_s = item.profile_id or "no config.json"
+                    print(f"  {n}. {item.root}  (Windows {ver_s} | {prof_s})")
+                print(THIN)
+                if args.yes:
+                    chosen = found[0]
+                else:
+                    try:
+                        sel = input(f"\n  Select [1-{len(found)}] (default 1): ").strip()
+                    except (EOFError, KeyboardInterrupt):
+                        print()
+                        sys.exit(0)
+                    if sel == "":
+                        sel = "1"
+                    if not (sel.isdigit() and 1 <= int(sel) <= len(found)):
+                        print("[-] Invalid selection.")
+                        sys.exit(1)
+                    chosen = found[int(sel) - 1]
+                target_path = str(chosen.root)
+
+        res = repair_installation(
+            target_path,
+            profiles_dir=profiles_dir,
+            profile_override=args.profile,
+            blobs_dir_override=args.blobs_dir,
+            timer_override=args.timer,
+            prefetchw_override=args.prefetchw,
+            early_bugcheck_override=args.early_bugcheck,
+            apply_overrides_fn=apply_profile_build_overrides,
+            skip_bcd=args.skip_bcd,
+            skip_registry=args.skip_registry,
+            backup=not args.no_backup,
+        )
+
+        print("\n" + RULE)
+        if res.ok:
+            print("  SUCCESS: WinPOPBit repair complete!")
+        else:
+            print("  COMPLETED WITH ERRORS:")
+            for err in res.errors:
+                print(f"    [-] {err}")
+        print(f"  Repatched system binaries : {len(res.patched_files)}")
+        print(f"  Already patched binaries  : {len(res.already_patched_files)}")
+        print(f"  Restored replacement DLLs : {len(res.restored_blobs)}")
+        if res.unchanged_blobs:
+            print(f"  Unchanged replacement DLLs: {len(res.unchanged_blobs)}")
+        if res.skipped_blobs:
+            print(f"  Skipped missing DLLs      : {', '.join(res.skipped_blobs)}")
+        if res.backup_dir and res.backup_dir.exists():
+            print(f"  Backups saved to          : {res.backup_dir}")
+        print(RULE)
+
+        if interactive and not args.winre:
+            _pause()
+        sys.exit(0 if res.ok else 1)
 
 
 if __name__ == "__main__":

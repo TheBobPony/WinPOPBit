@@ -85,6 +85,30 @@ class TestPopfAsm(unittest.TestCase):
         missing = expected - set(PATCHER_REGISTRY.keys())
         self.assertEqual(missing, set())
 
+    def test_setupplatform_bcd_payloads_intercept_newos_boot_status_policy(self):
+        spec = PATCHER_REGISTRY["setupplatform_bcd"].__popf_spec__
+        params = spec.rules[0].params
+        boot_status_policy_le = struct.pack("<I", 0x250000E0)
+        system_root_le = struct.pack("<I", 0x22000002)
+        for mode in (
+            "x86_fastcall",
+            "x86_win80_ltcg",
+            "x86_stdcall_iat",
+            "x64_iat",
+        ):
+            for tag in ("ni1_nx0", "ni0_nx1", "ni1_nx1"):
+                raw = bytes.fromhex(params[f"{mode}_{tag}_payload"])
+                self.assertIn(
+                    system_root_le,
+                    raw,
+                    f"{mode}_{tag} missing SystemRoot (0x22000002) check",
+                )
+                self.assertIn(
+                    boot_status_policy_le,
+                    raw,
+                    f"{mode}_{tag} missing BootStatusPolicy (0x250000E0) check for NewOS upgrades",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,9 +19,13 @@ from .wim import WimMountSession
 from .wimlib import find_wimlib, run_wimlib, get_image_indexes
 from .sevenzip import find_7zip, extract_iso
 from .core.engine import apply_popf_batch_to_file
-from .core.profile import Profile
+from .core.profile import Profile, read_pe_blob_info
 from .bcd import apply_bcd_commands
 from .patchers import PATCHER_REGISTRY
+from .repair import (
+    build_dedicated_repair_wim,
+    stage_recovery_files_for_os_image,
+)
 
 
 def get_oscdimg_version(bin_path: str) -> float:
@@ -471,6 +475,48 @@ def extract_eltorito_boot_images(iso_path: str, out_dir: str) -> tuple:
     return (bios_out, uefi_out)
 
 
+def prompt_skip_missing_winre(
+    index_num: int, *, missing_item: str = r"Windows\System32\Recovery\winre.wim"
+) -> bool:
+    """
+    Warns when `winre.wim` (or `boot.sdi`) is missing from `install.wim` and
+    asks the user whether to skip embedding the built-in `WinPOPBit Update Repair`
+    recovery image. Returns True to skip and continue, False to abort.
+    """
+    print(
+        f"\n[!] WARNING: '{missing_item}' was not found in install.wim (Index {index_num})."
+    )
+    print(
+        "    WinPOPBit uses winre.wim to build the built-in 'WinPOPBit Update Repair'"
+    )
+    print(
+        "    recovery image (so you can easily repatch Windows after Windows Update)."
+    )
+    if sys.stdin.isatty():
+        try:
+            reply = (
+                input(
+                    "    Skip embedding 'WinPOPBit Update Repair' and continue building the ISO? (y/N): "
+                )
+                .strip()
+                .lower()
+            )
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return False
+        if reply.startswith("y"):
+            print(
+                "[*] Skipping built-in 'WinPOPBit Update Repair' recovery image as requested."
+            )
+            return True
+        return False
+
+    print(
+        "[-] Non-interactive session: re-run with --no-recovery to skip embedding the recovery image."
+    )
+    return False
+
+
 def build_iso(
     input_iso: str,
     output_iso: str,
@@ -484,6 +530,8 @@ def build_iso(
     wimlib_path: str = None,
     sevenzip_path: str = None,
     no_pause: bool = False,
+    embed_recovery: bool = True,
+    allow_missing_blobs: bool = False,
 ):
     """
     Orchestrates the complete automated ISO build pipeline:
@@ -530,6 +578,7 @@ def build_iso(
     re_mount_dir = os.path.join(work_dir, "mountRE")
     local_boot_wim = os.path.join(work_dir, "boot.wim")
     local_install_wim = os.path.join(work_dir, "install.wim")
+    local_repair_wim = os.path.join(work_dir, "winpopbit_repair.wim")
 
     os.makedirs(work_dir, exist_ok=True)
 
@@ -691,6 +740,8 @@ def build_iso(
             wim_indexes = target_indexes
 
         # Mount and patch each selected OS index
+        built_repair_wim = None
+        boot_sdi_src = os.path.join(iso_files_dir, "boot", "boot.sdi")
         for idx, orig_idx in zip(wim_indexes, target_indexes):
             if idx != orig_idx:
                 print(
@@ -709,7 +760,8 @@ def build_iso(
                 winre_path = os.path.join(
                     mount_dir, "Windows", "System32", "Recovery", "winre.wim"
                 )
-                if session.stage("Windows\\System32\\Recovery\\winre.wim"):
+                has_winre = session.stage("Windows\\System32\\Recovery\\winre.wim")
+                if has_winre:
                     take_ownership_and_grant(winre_path)
                     clear_readonly(winre_path)
                     print(f"  [*] Patching nested Recovery Image (winre.wim)...")
@@ -721,6 +773,59 @@ def build_iso(
                         re_session.apply_offline_registry(profile.registry)
                         re_session.commit()
                     run_wimlib(["optimize", winre_path], check=True)
+
+                # Embed dedicated WinPOPBit Update Repair recovery environment (x64 OS only)
+                if embed_recovery:
+                    nt_path = os.path.join(
+                        mount_dir, "Windows", "System32", "ntoskrnl.exe"
+                    )
+                    _, _, os_arch = (
+                        read_pe_blob_info(nt_path)
+                        if os.path.isfile(nt_path)
+                        else (None, None, None)
+                    )
+                    if os_arch == "x64":
+                        if not has_winre and built_repair_wim is None:
+                            if prompt_skip_missing_winre(orig_idx):
+                                embed_recovery = False
+                            else:
+                                raise RuntimeError(
+                                    f"Build aborted: Windows\\System32\\Recovery\\winre.wim is missing in "
+                                    f"install.wim (Index {orig_idx}). Re-run with --no-recovery to skip."
+                                )
+                        elif not os.path.isfile(boot_sdi_src):
+                            if prompt_skip_missing_winre(
+                                orig_idx, missing_item=r"boot\boot.sdi"
+                            ):
+                                embed_recovery = False
+                            else:
+                                raise RuntimeError(
+                                    "Build aborted: boot\\boot.sdi is missing in ISO media. "
+                                    "Re-run with --no-recovery to skip."
+                                )
+                        else:
+                            if built_repair_wim is None:
+                                print(
+                                    "  [*] Building self-contained 'WinPOPBit Update Repair' recovery image..."
+                                )
+                                built_repair_wim = build_dedicated_repair_wim(
+                                    winre_path,
+                                    local_repair_wim,
+                                    work_dir=work_dir,
+                                    app_dir=get_app_dir(),
+                                    profile=profile,
+                                    blobs_dir=blobs_dir,
+                                    allow_missing_blobs=allow_missing_blobs,
+                                )
+                            session.stage("Windows\\Setup\\Scripts\\SetupComplete.cmd")
+                            stage_recovery_files_for_os_image(
+                                mount_dir,
+                                repair_wim_path=built_repair_wim,
+                                boot_sdi_path=boot_sdi_src,
+                            )
+                            print(
+                                "  [+] Embedded self-contained 'WinPOPBit Update Repair' image in Windows\\WinPOPBit\\."
+                            )
 
                 session.commit()
 
@@ -815,7 +920,7 @@ def build_iso(
     print(f"[*] Cleaning up build workspace: {work_dir}...")
     for path in (iso_files_dir, mount_dir, re_mount_dir, eltorito_dir):
         force_remove_tree(path)
-    for path in (local_boot_wim, local_install_wim):
+    for path in (local_boot_wim, local_install_wim, local_repair_wim):
         if os.path.exists(path):
             clear_readonly(path)
             try:

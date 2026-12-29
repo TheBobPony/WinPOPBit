@@ -18,6 +18,7 @@
 .equ BCD_LIB_APPLICATION_PATH,         0x12000002
 .equ BCD_OSLOADER_SYSTEM_ROOT,         0x22000002
 .equ BCD_OSLOADER_NX_POLICY,           0x25000020
+.equ BCD_OSLOADER_BOOT_STATUS_POLICY,  0x250000e0
 
     mov edx, dword ptr [esp + 8]    /* elem */
 
@@ -37,14 +38,15 @@
 .endif
 
 .Lchk_os:
-.if PATCH_NOINTEGRITY
     cmp edx, BCD_OSLOADER_SYSTEM_ROOT
     je .Ldo_hook
+    cmp edx, BCD_OSLOADER_BOOT_STATUS_POLICY
+    je .Ldo_hook
+.if PATCH_NOINTEGRITY
     cmp edx, BCD_LIB_APPLICATION_PATH
     jne .Lcall_iat
 .else
-    cmp edx, BCD_OSLOADER_SYSTEM_ROOT
-    jne .Lcall_iat
+    jmp .Lcall_iat
 .endif
 
 .Ldo_hook:
@@ -76,8 +78,8 @@
 
 .if PATCH_NX
 .if PATCH_NOINTEGRITY
-    cmp esi, BCD_OSLOADER_SYSTEM_ROOT
-    jne .Ldone
+    cmp esi, BCD_LIB_APPLICATION_PATH
+    je .Ldone
 .endif
     push 0
     push 2
